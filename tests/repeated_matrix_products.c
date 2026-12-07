@@ -7,6 +7,8 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <sys/mman.h>
+#include <unistd.h>
 
 /**
  * @~japanese
@@ -67,22 +69,32 @@ static bool fp64_check_product(apple_fp64_multiplier_t *multiplier, uint32_t m, 
  * @~japanese
  * @brief 行ごとおよび列ごとの係数を持つ大きな長方形の行列積を計算し、厳密な整数の期待値と一致するか検証する。
  * @param[in,out] multiplier 行列積を実行する計算器。
+ * @param[in] m 出力行列の行数。
+ * @param[in] n 出力行列の列数。
+ * @param[in] k 内積の項数。
+ * @param[in] batch_rows 作業領域で一度に処理する行数。
  * @param[in] wide_exponents 内積の方向に逆向きの指数スケーリングを与えて、入力の指数範囲を広げる場合はtrue。
  * @return すべての出力要素のビット列が期待値と一致した場合はtrue。
- * @note 奇数のバッチサイズ（255）を指定し、符号や指数が異なる行と列を混在させる。
- * @note 行と列の中央付近のブロックで係数を変え、整数化した値の下位ゼロビット数がブロックごとに異なるようにする。
+ * @note 端数の残るバッチサイズを指定し、符号や指数が異なる行と列を混在させる。
+ * @note 行と列の分割ブロックごとに係数を変え、整数化した値の下位ゼロビット数がブロック間で異なるようにする。
  * @~english
- * @brief Compute a large rectangular matrix product with row-wise and column-wise factors and verify it against exact integer expectations.
+ * @brief Compute a large rectangular matrix product with row-wise and column-wise factors and verify it against
+ * exact integer expectations.
  * @param[in,out] multiplier Multiplier computing the matrix product.
- * @param[in] wide_exponents true to apply opposite exponent scaling along the inner dimension and widen the input exponent range.
+ * @param[in] m Number of output rows.
+ * @param[in] n Number of output columns.
+ * @param[in] k Number of dot-product terms.
+ * @param[in] batch_rows Number of rows processed per batch in the workspace.
+ * @param[in] wide_exponents true to apply opposite exponent scaling along the inner dimension and widen the input
+ * exponent range.
  * @return true if the bit pattern of every output element matches the expected value.
- * @note Uses an odd row batch size (255) and mixes rows and columns with varying signs and exponents.
- * @note Adjusts factors in central row and column blocks so that the trailing-zero bit counts of integer-scaled values vary across blocks.
+ * @note Uses non-power-of-two batch sizes and mixes rows and columns with varying signs and exponents.
+ * @note Adjusts factors across partitioned blocks so that trailing-zero bit counts vary across blocks.
  * @~
  */
-static bool fp64_check_factored_product(apple_fp64_multiplier_t *multiplier, bool wide_exponents)
+static bool fp64_check_factored_product(apple_fp64_multiplier_t *multiplier, uint32_t m, uint32_t n,
+                                        uint32_t k, uint32_t batch_rows, bool wide_exponents)
 {
-    const uint32_t m = 1026, n = 1152, k = 2048;
     size_t a_count = (size_t)m * k, b_count = (size_t)k * n;
     double *a = malloc(a_count * sizeof(double)), *b = malloc(b_count * sizeof(double));
     if (a == NULL || b == NULL) {
@@ -108,7 +120,7 @@ static bool fp64_check_factored_product(apple_fp64_multiplier_t *multiplier, boo
     }
     apple_fp64_result_t result = {0};
     apple_fp64_error_t error = {0};
-    apple_fp64_options_t options = {255};
+    apple_fp64_options_t options = {batch_rows};
     apple_fp64_status_t status = apple_fp64_multiply(multiplier, a, a_count, b, b_count,
                                                     m, n, k, options, &result, &error);
     bool matches = status == APPLE_FP64_SUCCESS && result.count == (size_t)m * n;
@@ -128,6 +140,59 @@ static bool fp64_check_factored_product(apple_fp64_multiplier_t *multiplier, boo
     apple_fp64_error_destroy(&error);
     free(a);
     free(b);
+    return matches;
+}
+
+/**
+ * @~japanese
+ * @brief 読み取り専用ページに配置された2 MiB以上の入力と、ページ境界から8バイトずれた2 MiB以上の入力で厳密な積が求まるか検証する。
+ * @param[in,out] multiplier 行列積を実行する計算器。
+ * @return すべての出力要素が期待値と一致した場合はtrue。
+ * @~english
+ * @brief Verify exact matrix multiplication when one 2 MiB input resides in read-only virtual memory pages and
+ * the other starts at a non-page-aligned 8-byte offset.
+ * @param[in,out] multiplier Multiplier computing the matrix product.
+ * @return true if every output element matches the expected value.
+ * @~
+ */
+static bool fp64_check_readonly_and_offset_inputs(apple_fp64_multiplier_t *multiplier)
+{
+    const uint32_t n = 512;
+    const size_t count = (size_t)n * n;
+    const size_t bytes = count * sizeof(double);
+    const size_t page_size = (size_t)getpagesize();
+    const size_t mapped_bytes = (bytes + page_size - 1) & ~(page_size - 1);
+    double *readonly_a = mmap(NULL, mapped_bytes, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANON, -1, 0);
+    if (readonly_a == MAP_FAILED) return false;
+    double *raw_b = malloc(bytes + sizeof(double));
+    if (raw_b == NULL) {
+        munmap(readonly_a, mapped_bytes);
+        return false;
+    }
+    double *offset_b = ((uintptr_t)raw_b % page_size) == 0 ? raw_b + 1 : raw_b;
+    for (size_t index = 0; index < count; ++index) {
+        readonly_a[index] = 0.5;
+        offset_b[index] = -1.5;
+    }
+    if (mprotect(readonly_a, mapped_bytes, PROT_READ) != 0) {
+        free(raw_b);
+        munmap(readonly_a, mapped_bytes);
+        return false;
+    }
+    apple_fp64_result_t result = {0};
+    apple_fp64_error_t error = {0};
+    apple_fp64_status_t status = apple_fp64_multiply(multiplier, readonly_a, count, offset_b, count,
+                                                    n, n, n, apple_fp64_default_options(), &result, &error);
+    double expected = (double)n * 0.5 * (-1.5);
+    bool matches = status == APPLE_FP64_SUCCESS && result.count == count;
+    for (size_t index = 0; matches && index < result.count; ++index)
+        matches = memcmp(&result.values[index], &expected, sizeof(expected)) == 0;
+    if (!matches) fprintf(stderr, "読み取り専用およびオフセット付き入力の積が一致しません: %s\n",
+                          error.message != NULL ? error.message : "出力の長さまたは値が異なります。");
+    apple_fp64_result_destroy(&result);
+    apple_fp64_error_destroy(&error);
+    free(raw_b);
+    munmap(readonly_a, mapped_bytes);
     return matches;
 }
 
@@ -261,8 +326,11 @@ int main(int argc, char **argv)
                 && fp64_check_product(multiplier, 33, 65, 7, 0, 4, (apple_fp64_options_t){11})
                 && fp64_check_unreadable_library(argv[1])
                 && fp64_check_input_ranges(multiplier)
-                && fp64_check_factored_product(multiplier, false)
-                && fp64_check_factored_product(multiplier, true)
+                && fp64_check_factored_product(multiplier, 1026, 1152, 2048, 255, false)
+                && fp64_check_factored_product(multiplier, 1026, 1152, 2048, 255, true)
+                && fp64_check_factored_product(multiplier, 2052, 2304, 1024, 259, false)
+                && fp64_check_factored_product(multiplier, 2052, 2304, 1024, 259, true)
+                && fp64_check_readonly_and_offset_inputs(multiplier)
                 && fp64_check_product(multiplier, 9, 3, 11, 2, -0.5, (apple_fp64_options_t){2})
                 && strcmp(device_name, apple_fp64_device_name(multiplier)) == 0;
     apple_fp64_multiplier_destroy(multiplier);

@@ -19,6 +19,14 @@ typedef metal::uint fp64_word_t; /**< @~japanese 多倍長の整数およびビ�
                                           * space.
                                           * @~
                                           */
+#define FP64_CONSTANT_ADDRESS constant /**< @~japanese Metalの定数アドレス空間にある参照先を表す修飾子。
+                                        * @~english Address-space qualifier for references into Metal constant memory.
+                                        * @~
+                                        */
+#define FP64_THREAD_ADDRESS thread /**< @~japanese Metalのスレッドローカル空間にある参照先を表す修飾子。
+                                    * @~english Address-space qualifier for references into Metal thread-local memory.
+                                    * @~
+                                    */
 #else
 typedef uint32_t fp64_word_t; /**< @~japanese 多倍長の整数およびビット列の操作に使う32ビットの符号なし整数。
                                * @~english Unsigned 32-bit integer used for multi-precision integers and bit
@@ -29,6 +37,14 @@ typedef uint32_t fp64_word_t; /**< @~japanese 多倍長の整数およびビッ�
                                     * @~english Qualifier keeping constants in each CPU translation unit.
                                     * @~
                                     */
+#define FP64_CONSTANT_ADDRESS /**< @~japanese CPU側ではアドレス空間の修飾を行わない。
+                               * @~english Empty address-space qualifier on the CPU.
+                               * @~
+                               */
+#define FP64_THREAD_ADDRESS /**< @~japanese CPU側ではスレッドアドレス空間の修飾を行わない。
+                             * @~english Empty thread address-space qualifier on the CPU.
+                             * @~
+                             */
 #endif
 
 #define FP64_DIGIT_BITS (18u) /**< @~japanese 多倍長整数の1桁あたりのビット数。CRTの係数と余りの積和が下位からの繰り上がりを含めて32ビットに収まる幅。
@@ -62,6 +78,13 @@ FP64_CONSTANT fp64_word_t FP64_CRT_MODULI[] = { /**< @~japanese CRTで使用す�
                                                                                 * @~english Maximum number of candidate moduli for CRT.
                                                                                 * @~
                                                                                 */
+FP64_CONSTANT fp64_word_t FP64_MAX_CRT_PRODUCT_DIGITS[FP64_MAX_LIMBS] = { /**< @~japanese 利用可能な全49個の法の積P_maxを基数2^18で表した20桁の定数。
+                                                                           * @~english Product P_max of all 49 candidate moduli represented in 20 base-2^18 digits.
+                                                                           * @~
+                                                                           */
+    197376u, 237639u, 152226u, 234793u, 60121u, 21125u, 40015u, 207428u, 179638u, 90115u,
+    194933u, 228031u, 59419u, 30038u, 157749u, 29537u, 145048u, 86373u, 240699u, 0u
+};
 #define FP64_ZERO_EXPONENT (-2147483647) /**< @~japanese 最大の指数を求める集計で、値がゼロの要素を候補から除外するための最小値。
                                           * @~english Sentinel minimum value used to exclude zero elements when
                                           * finding the maximum exponent.
@@ -92,11 +115,26 @@ FP64_CONSTANT fp64_word_t FP64_CRT_MODULI[] = { /**< @~japanese CRTで使用す�
                                * matrix multiplication.
                                * @~
                                */
-#define FP64_COLUMN_SIMD_GROUPS (4u) /**< @~japanese 列方向の入力解析で、同じ32列の内積方向を分担して走査するSIMDグループの個数。
+#define FP64_ROW_SIMD_GROUPS (4u) /**< @~japanese 行方向の入力解析で、1行の内積方向を分担して走査するSIMDグループの個数。
+                                   * @~english Number of SIMD groups sharing the scan along the inner dimension
+                                   * of each row during row analysis.
+                                   * @~
+                                   */
+#define FP64_COLUMN_SIMD_GROUPS (8u) /**< @~japanese 列方向の入力解析で、同じ32列の内積方向を分担して走査するSIMDグループの個数。
                                       * @~english Number of SIMD groups sharing the scan along the inner
                                       * dimension for the same 32 columns during column analysis.
                                       * @~
                                       */
+#define FP64_SHARED_POWERS_LIMIT (4096u) /**< @~japanese 余り変換カーネルでスレッドグループ共有メモリーへ読み込む2のべき乗剰余表の最大要素数（8 KiB）。
+                                          * @~english Maximum number of entries of the power-of-two residue table
+                                          * preloaded into threadgroup shared memory during residue conversion (8 KiB).
+                                          * @~
+                                          */
+#define FP64_INDIRECT_DISPATCH_COUNT (6u) /**< @~japanese 入力解析コマンドバッファー内で条件付き指数調整に使う間接ディスパッチ引数の個数。
+                                           * @~english Number of indirect dispatch argument entries used for
+                                           * conditional exponent adjustment inside the analysis command buffer.
+                                           * @~
+                                           */
 
 /**
  * @~japanese
@@ -109,8 +147,10 @@ FP64_CONSTANT fp64_word_t FP64_CRT_MODULI[] = { /**< @~japanese CRTで使用す�
  * @~
  */
 #define FP64_RECONSTRUCTION_KERNELS(apply) \
-    apply(small, 4u) \
+    apply(tiny, 4u) \
+    apply(small, 6u) \
     apply(medium, 8u) \
+    apply(wide, 10u) \
     apply(large, 12u) \
     apply(full, FP64_MAX_LIMBS)
 
@@ -143,24 +183,45 @@ FP64_CONSTANT fp64_word_t FP64_RECONSTRUCTION_CAPACITIES[] = { /**< @~japanese �
 #ifndef __METAL_VERSION__
 /**
  * @~japanese
- * @brief 復元用カーネルの定義から、Metalライブラリー内の関数名文字列を取り出す補助マクロ。
+ * @brief 通常の出力余り配列を読み込む復元用カーネルの関数名文字列を取り出す補助マクロ。
  * @param[in] name カーネルの接尾辞。
  * @param[in] size 多倍長整数の桁数。
  * @~english
- * @brief Helper macro building the Metal library function name string from a reconstruction kernel entry.
+ * @brief Helper macro building the Metal function name for a standard reconstruction kernel entry.
  * @param[in] name Kernel suffix.
  * @param[in] size Number of multi-precision integer digits.
  * @~
  */
 #define FP64_RECONSTRUCTION_NAME(name, size) "reconstruct_" #name,
-static const char *const FP64_RECONSTRUCTION_NAMES[] = { /**< @~japanese Metalライブラリーから検索する復元用カーネルの関数名一覧。
-                                                          * @~english Function names of the reconstruction
+static const char *const FP64_RECONSTRUCTION_NAMES[] = { /**< @~japanese 通常の出力余り配列から復元するMetalカーネルの関数名一覧。
+                                                          * @~english Function names of the direct reconstruction
                                                           * kernels looked up in the Metal library.
                                                           * @~
                                                           */
     FP64_RECONSTRUCTION_KERNELS(FP64_RECONSTRUCTION_NAME)
 };
 #undef FP64_RECONSTRUCTION_NAME
+
+/**
+ * @~japanese
+ * @brief 1段のStrassen法の7つのブロック積を直接合成して復元するカーネルの関数名文字列を取り出す補助マクロ。
+ * @param[in] name カーネルの接尾辞。
+ * @param[in] size 多倍長整数の桁数。
+ * @~english
+ * @brief Helper macro building the Metal function name for a fused 1-level Strassen reconstruction kernel entry.
+ * @param[in] name Kernel suffix.
+ * @param[in] size Number of multi-precision integer digits.
+ * @~
+ */
+#define FP64_STRASSEN_RECONSTRUCTION_NAME(name, size) "reconstruct_strassen_" #name,
+static const char *const FP64_STRASSEN_RECONSTRUCTION_NAMES[] = { /**< @~japanese 1段のStrassenブロック積を直接合成して復元するMetalカーネルの関数名一覧。
+                                                                   * @~english Function names of the fused 1-level
+                                                                   * Strassen reconstruction kernels in the Metal library.
+                                                                   * @~
+                                                                   */
+    FP64_RECONSTRUCTION_KERNELS(FP64_STRASSEN_RECONSTRUCTION_NAME)
+};
+#undef FP64_STRASSEN_RECONSTRUCTION_NAME
 #endif
 
 #undef FP64_CONSTANT
@@ -209,10 +270,10 @@ typedef struct fp64_scale_s {
 
 /**
  * @~japanese
- * @brief GPUでの入力解析で求めた、行列AとBの整数幅および非有限値の有無を保持する構造体。
+ * @brief GPUでの入力解析で求めた整数幅、非有限値・指数調整の有無、および条件付き指数調整用の間接ディスパッチ引数。
  * @~english
- * @brief Integer widths of matrices A and B and the presence of nonfinite values determined by GPU input
- * analysis.
+ * @brief Integer widths, nonfinite and exponent-adjustment flags, and indirect dispatch arguments written by GPU
+ * input analysis.
  * @~
  */
 typedef struct fp64_input_analysis_s {
@@ -230,6 +291,16 @@ typedef struct fp64_input_analysis_s {
                             * @~english One if either A or B contains a NaN or infinity, otherwise zero.
                             * @~
                             */
+    fp64_word_t shifted; /**< @~japanese 内積方向の指数調整を適用した解析結果である場合は1、元の入力のままの場合は0。
+                          * @~english One when inner-dimension exponent adjustment was applied, otherwise zero.
+                          * @~
+                          */
+    fp64_word_t indirect_grids[FP64_INDIRECT_DISPATCH_COUNT][3]; /**< @~japanese 条件付き指数調整を実行する6段階の間接ディスパッチ用スレッドグループ数（X, Y, Z）。
+                                                                  * @~english Threadgroup grid counts (X, Y, Z)
+                                                                  * for the six conditional exponent-adjustment
+                                                                  * indirect dispatches.
+                                                                  * @~
+                                                                  */
 } fp64_input_analysis_t;
 
 /**
@@ -264,6 +335,11 @@ typedef fp64_big_uint_s<FP64_MAX_LIMBS> fp64_big_uint_t; /**< @~japanese CPU側�
                                                     * each GPU thread.
                                                     * @~
                                                     */
+#define FP64_BIG_LIMB_CAPACITY (limb_count) /**< @~japanese 現在の特殊化で保持している多倍長整数の配列要素数。
+                                             * @~english Array capacity of the multi-precision integer in the
+                                             * current specialization.
+                                             * @~
+                                             */
 #else
 typedef struct fp64_big_uint_s {
     fp64_word_t digits[FP64_MAX_LIMBS]; /**< @~japanese 最下位桁から順に並ぶ配列。正規化後の各桁はFP64_DIGIT_MASK以下。
@@ -281,6 +357,11 @@ typedef struct fp64_big_uint_s {
                                         * @~english Multi-precision integer type used on the CPU.
                                         * @~
                                         */
+#define FP64_BIG_LIMB_CAPACITY (FP64_MAX_LIMBS) /**< @~japanese CPU側の多倍長整数が保持する最大桁数。
+                                                 * @~english Maximum digit capacity of multi-precision integers
+                                                 * on the CPU.
+                                                 * @~
+                                                 */
 #endif
 
 #ifdef __METAL_VERSION__
@@ -381,7 +462,7 @@ typedef struct fp64_crt_plan_s {
  * @~
  */
 typedef struct fp64_batch_parameters_s {
-    fp64_word_t rows; /**< @~japanese 今回の処理が対象とする行数。
+    fp64_word_t rows; /**< @~japanese 現在のディスパッチが対象とする行数。
                        * @~english Number of rows processed in the current dispatch.
                        * @~
                        */
@@ -405,14 +486,14 @@ typedef struct fp64_batch_parameters_s {
                               * @~english Integer width of matrix B.
                               * @~
                               */
-    fp64_word_t total_rows; /**< @~japanese 行列A全体の行数。Strassen法で上半分と下半分のブロックを対応付けるために使う。
+    fp64_word_t total_rows; /**< @~japanese 行列A全体の行数。Strassen法で分割された行ブロックを対応付けるために使う。
                              * @~english Total number of rows in matrix A, used in Strassen's algorithm to pair
-                             * rows from the top and bottom halves.
+                             * rows across partitioned blocks.
                              * @~
                              */
-    fp64_word_t strassen; /**< @~japanese Strassen法で2x2ブロックに分割して処理する場合は1、通常の行列積では0。
-                           * @~english One when partitioning into 2x2 blocks for Strassen multiplication,
-                           * otherwise zero.
+    fp64_word_t strassen; /**< @~japanese Strassen法の再帰段数（通常の行列積は0、2x2分割は1、4x4分割は2）。
+                           * @~english Strassen recursion depth (0 for standard multiplication, 1 for 2x2
+                           * partitioning, 2 for 4x4 partitioning).
                            * @~
                            */
     fp64_word_t shifted; /**< @~japanese 内積方向の指数の調整量を適用する場合は1、適用しない場合は0。
@@ -438,6 +519,39 @@ static inline fp64_word_t fp64_word_bit_length(fp64_word_t value) {
 #else
     return value == 0 ? 0u : 32u - (fp64_word_t)__builtin_clz(value);
 #endif
+}
+
+/**
+ * @~japanese
+ * @brief 内積の項数と整数幅が、利用可能な全49個の法の積P_maxで表現できる範囲に収まるかを判定する。
+ * @param[in] inner 内積の項数（1以上）。
+ * @param[in] precision_a 行列Aの整数幅。
+ * @param[in] precision_b 行列Bの整数幅。
+ * @return P_max > 2 * inner * 2^(precision_a + precision_b) を満たす場合はtrue、超える場合はfalse。
+ * @~english
+ * @brief Check whether the required dot-product range fits within the product P_max of all 49 candidate moduli.
+ * @param[in] inner Positive number of terms in each dot product.
+ * @param[in] precision_a Integer width of matrix A.
+ * @param[in] precision_b Integer width of matrix B.
+ * @return true if P_max > 2 * inner * 2^(precision_a + precision_b), otherwise false.
+ * @~
+ */
+static inline bool fp64_crt_fits_maximum(fp64_word_t inner, fp64_word_t precision_a, fp64_word_t precision_b) {
+    fp64_word_t precision = precision_a + precision_b;
+    if (precision < precision_a || precision + fp64_word_bit_length(inner) + 1u > FP64_MAX_LIMBS * FP64_DIGIT_BITS)
+        return false;
+    fp64_word_t bound[FP64_MAX_LIMBS] = {0};
+    for (fp64_word_t bit = 0; bit < 32u; ++bit) {
+        if ((inner >> bit) & 1u) {
+            fp64_word_t position = precision + 1u + bit;
+            bound[position / FP64_DIGIT_BITS] |= 1u << (position % FP64_DIGIT_BITS);
+        }
+    }
+    for (int i = (int)FP64_MAX_LIMBS - 1; i >= 0; --i) {
+        if (FP64_MAX_CRT_PRODUCT_DIGITS[i] != bound[i])
+            return FP64_MAX_CRT_PRODUCT_DIGITS[i] > bound[i];
+    }
+    return false;
 }
 
 /**
@@ -533,6 +647,29 @@ static inline fp64_word_t fp64_word_mod(fp64_word_t value, fp64_modulus_t modulu
 
 /**
  * @~japanese
+ * @brief 法256に対して、整数化した仮数と2のべき乗の積を符号付きINT8の対称な余り（-128～127）へ直接変換する。
+ * @param[in] mantissa 整数化で取り出した仮数の絶対値。
+ * @param[in] negative 元の要素が負である場合はtrue。
+ * @param[in] shift 仮数に掛ける2のべき乗の指数。
+ * @return [-128, 127] の範囲にある法256の対称な余り。
+ * @~english
+ * @brief Directly reduce an integer-converted significand times 2^shift modulo 256 into a symmetric INT8 residue
+ * in [-128, 127] using bitwise operations.
+ * @param[in] mantissa Magnitude of the integer-converted significand.
+ * @param[in] negative true if the original element is negative.
+ * @param[in] shift Power-of-two exponent multiplying the significand.
+ * @return Symmetric residue modulo 256 in [-128, 127].
+ * @~
+ */
+static inline int fp64_signed_residue_256(fp64_bits_t mantissa, bool negative, fp64_word_t shift) {
+    if (shift >= 8u) return 0;
+    fp64_word_t low = (mantissa.low << shift) & 255u;
+    if (negative) low = (0u - low) & 255u;
+    return low >= 128u ? (int)low - 256 : (int)low;
+}
+
+/**
+ * @~japanese
  * @brief 整数化した仮数と2のべき乗の積を法で割り、符号付きINT8に収まる対称な余りへ変換する。
  * @param[in] mantissa 整数化で取り出した仮数の絶対値（最大53ビット）。
  * @param[in] negative 元の要素が負である場合はtrue。
@@ -586,6 +723,31 @@ static inline int fp64_big_compare(FP64_BIG_VALUE left, FP64_BIG_VALUE right, fp
 
 /**
  * @~japanese
+ * @brief スレッド内の多倍長整数と、定数表内の多倍長整数の大小をローカル配列へ複写せずに直接比較する。
+ * @param[in] left 左辺の多倍長整数。
+ * @param[in] right 定数表にある右辺の多倍長整数へのポインター。
+ * @param[in] limbs 比較する桁数。
+ * @return left < *right の場合は-1、等しい場合は0、left > *right の場合は1。
+ * @~english
+ * @brief Compare a thread-local multi-precision integer directly against a constant-table multi-precision
+ * integer without copying the table entry into registers.
+ * @param[in] left Left multi-precision integer.
+ * @param[in] right Pointer to the right multi-precision integer in constant memory.
+ * @param[in] limbs Number of digits to compare.
+ * @return -1 if left < *right, 0 if equal, and 1 if left > *right.
+ * @~
+ */
+FP64_BIG_FUNCTION
+static inline int fp64_big_compare_constant(FP64_BIG_VALUE left, FP64_CONSTANT_ADDRESS const fp64_big_uint_t *right, fp64_word_t limbs) {
+    for (int i = (int)(limbs) - 1; i >= 0; --i) {
+        fp64_word_t r = right->digits[i];
+        if (left.digits[i] != r) return left.digits[i] < r ? -1 : 1;
+    }
+    return 0;
+}
+
+/**
+ * @~japanese
  * @brief 2つの多倍長整数の非負の差（left - right）を求める。
  * @param[in] left 引かれる多倍長整数。
  * @param[in] right 引く多倍長整数。
@@ -609,6 +771,38 @@ static inline FP64_BIG_VALUE fp64_big_subtract(FP64_BIG_VALUE left, FP64_BIG_VAL
         fp64_word_t subtrahend = right.digits[i] + borrow;
         result.digits[i] = (left.digits[i] - subtrahend) & FP64_DIGIT_MASK;
         borrow = left.digits[i] < subtrahend;
+    }
+    return result;
+}
+
+/**
+ * @~japanese
+ * @brief 定数表内の多倍長整数からスレッド内の多倍長整数を引いた非負の差（*left - right）を求める。
+ * @param[in] left 定数表にある引かれる多倍長整数へのポインター。
+ * @param[in] right 引く多倍長整数。
+ * @param[in] limbs 計算する桁数。
+ * @return *leftからrightを引いた多倍長整数。
+ * @pre *leftはright以上であること。
+ * @~english
+ * @brief Compute the nonnegative difference (*left - right) subtracting a thread-local multi-precision integer
+ * from a constant-table multi-precision integer without copying the table entry.
+ * @param[in] left Pointer to the minuend in constant memory.
+ * @param[in] right Subtrahend.
+ * @param[in] limbs Number of digits to process.
+ * @return Multi-precision integer equal to *left minus right.
+ * @pre *left must be greater than or equal to right.
+ * @~
+ */
+FP64_BIG_FUNCTION
+static inline FP64_BIG_VALUE fp64_big_subtract_from_constant(FP64_CONSTANT_ADDRESS const fp64_big_uint_t *left,
+                                                             FP64_BIG_VALUE right, fp64_word_t limbs) {
+    FP64_BIG_VALUE result = {0};
+    fp64_word_t borrow = 0;
+    for (fp64_word_t i = 0; i < limbs; ++i) {
+        fp64_word_t minuend = left->digits[i];
+        fp64_word_t subtrahend = right.digits[i] + borrow;
+        result.digits[i] = (minuend - subtrahend) & FP64_DIGIT_MASK;
+        borrow = minuend < subtrahend;
     }
     return result;
 }
@@ -685,54 +879,49 @@ static inline fp64_word_t fp64_big_bit_length(FP64_BIG_VALUE value, fp64_word_t 
 
 /**
  * @~japanese
- * @brief 多倍長整数の指定したビット位置から連続する32ビットを取り出す。
- * @param[in] value 対象の多倍長整数。
+ * @brief 32ビット語配列の指定したビット位置から連続する32ビットを、除算なしのシフト演算だけで取り出す。
+ * @param[in] words 最下位語から順に並ぶ32ビット語配列。
+ * @param[in] word_count 有効な語数。
  * @param[in] start 取り出す最下位ビットの位置（0始まり）。
- * @param[in] limbs 有効な桁数。
- * @return startから始まる32ビットの値（有効な桁の範囲を超える上位ビットは0）。
+ * @return startから始まる32ビットの値（有効な語の範囲を超える上位ビットは0）。
  * @~english
- * @brief Extract 32 contiguous bits starting at a specified bit position in a multi-precision integer.
- * @param[in] value Multi-precision integer to read.
+ * @brief Extract 32 contiguous bits starting at a specified bit position from an array of 32-bit words using
+ * shifts without division.
+ * @param[in] words Array of 32-bit words ordered from least to most significant.
+ * @param[in] word_count Number of active 32-bit words.
  * @param[in] start Zero-based bit position of the least significant bit to extract.
- * @param[in] limbs Number of active digits.
- * @return 32-bit window starting at start, with bits beyond the active digits filled with zero.
+ * @return 32-bit window starting at start, with bits beyond word_count filled with zero.
  * @~
  */
-FP64_BIG_FUNCTION
-static inline fp64_word_t fp64_big_window(FP64_BIG_VALUE value, fp64_word_t start, fp64_word_t limbs) {
-    fp64_word_t digit = start / FP64_DIGIT_BITS, offset = start % FP64_DIGIT_BITS;
-    if (digit >= limbs) return 0;
-    // 1桁は18ビットであるため、任意のビット位置から始まる32ビットは最大3つの連続する桁にまたがる。
-    fp64_word_t result = value.digits[digit] >> offset;
-    if (digit + 1 < limbs) result |= value.digits[digit + 1] << (FP64_DIGIT_BITS - offset);
-    if (offset > 2 * FP64_DIGIT_BITS - 32 && digit + 2 < limbs)
-        result |= value.digits[digit + 2] << (2 * FP64_DIGIT_BITS - offset);
+static inline fp64_word_t fp64_words_window(FP64_THREAD_ADDRESS const fp64_word_t *words, fp64_word_t word_count, fp64_word_t start) {
+    fp64_word_t word = start >> 5, offset = start & 31u;
+    if (word >= word_count) return 0u;
+    fp64_word_t result = words[word] >> offset;
+    if (offset != 0u && word + 1u < word_count) result |= words[word + 1u] << (32u - offset);
     return result;
 }
 
 /**
  * @~japanese
- * @brief 多倍長整数において、指定したビット位置より下位に1のビットが存在するかを調べる。
- * @param[in] value 対象の多倍長整数。
+ * @brief 32ビット語配列において、指定したビット位置より下位に1のビットが存在するかを調べる。
+ * @param[in] words 最下位語から順に並ぶ32ビット語配列。
+ * @param[in] word_count 有効な語数。
  * @param[in] end 調べる範囲の上限のビット位置（この位置のビット自体は含めない）。
- * @param[in] limbs 有効な桁数。
  * @return 0番目からend - 1番目までのビットに1が1つでもあればtrue、すべて0であればfalse。
  * @~english
- * @brief Check whether any bit strictly below a specified bit position is nonzero in a multi-precision
- * integer.
- * @param[in] value Multi-precision integer to examine.
+ * @brief Check whether any bit strictly below a specified bit position is nonzero in a 32-bit word array.
+ * @param[in] words Array of 32-bit words ordered from least to most significant.
+ * @param[in] word_count Number of active 32-bit words.
  * @param[in] end Exclusive upper bit position of the range to check.
- * @param[in] limbs Number of active digits.
  * @return true if any bit in positions [0, end - 1] is 1, otherwise false.
  * @~
  */
-FP64_BIG_FUNCTION
-static inline bool fp64_big_any_below(FP64_BIG_VALUE value, fp64_word_t end, fp64_word_t limbs) {
-    fp64_word_t whole = end / FP64_DIGIT_BITS, tail = end % FP64_DIGIT_BITS;
-    for (fp64_word_t i = 0; i < limbs && i < whole; ++i) {
-        if (value.digits[i] != 0) return true;
+static inline bool fp64_words_any_below(FP64_THREAD_ADDRESS const fp64_word_t *words, fp64_word_t word_count, fp64_word_t end) {
+    fp64_word_t whole = end >> 5, tail = end & 31u;
+    for (fp64_word_t i = 0; i < word_count && i < whole; ++i) {
+        if (words[i] != 0u) return true;
     }
-    return whole < limbs && (value.digits[whole] & ((1u << tail) - 1u)) != 0;
+    return tail != 0u && whole < word_count && (words[whole] & ((1u << tail) - 1u)) != 0u;
 }
 
 /**
@@ -756,25 +945,51 @@ static inline bool fp64_big_any_below(FP64_BIG_VALUE value, fp64_word_t end, fp6
  */
 FP64_BIG_FUNCTION
 static inline fp64_bits_t fp64_pack_fp64(FP64_BIG_VALUE magnitude, bool negative, int scale, fp64_word_t limbs) {
-    fp64_word_t length = fp64_big_bit_length(magnitude, limbs);
-    if (length == 0) return (fp64_bits_t){0, 0};
-    fp64_word_t sign = negative ? 0x80000000u : 0;
+    // 18ビット単位の桁を一度32ビット語へ詰め直すことで、ビット窓の抽出から18による除算と剰余をなくす。
+    enum {
+        FP64_PACK_WORDS = (FP64_BIG_LIMB_CAPACITY * FP64_DIGIT_BITS + 31u) / 32u /**< @~japanese 多倍長整数の全ビットを格納する32ビット語の個数。
+                                                                                  * @~english Number of 32-bit words holding all bits of the multi-precision integer.
+                                                                                  * @~
+                                                                                  */
+    };
+    fp64_word_t words[FP64_PACK_WORDS] = {0};
+#ifdef __METAL_VERSION__
+    #pragma unroll
+#endif
+    for (fp64_word_t d = 0; d < FP64_BIG_LIMB_CAPACITY; ++d) {
+        if (d < limbs) {
+            fp64_word_t bit = d * FP64_DIGIT_BITS;
+            fp64_word_t w = bit >> 5, off = bit & 31u;
+            words[w] |= magnitude.digits[d] << off;
+            if (off > 32u - FP64_DIGIT_BITS && w + 1u < (fp64_word_t)FP64_PACK_WORDS)
+                words[w + 1u] |= magnitude.digits[d] >> (32u - off);
+        }
+    }
+    fp64_word_t active_words = (limbs * FP64_DIGIT_BITS + 31u) >> 5;
+    int top = (int)active_words - 1;
+    while (top >= 0 && words[top] == 0u) --top;
+    if (top < 0) return (fp64_bits_t){0, 0};
+    fp64_word_t word_count = (fp64_word_t)top + 1u;
+    fp64_word_t length = (fp64_word_t)top * 32u + fp64_word_bit_length(words[top]);
+    fp64_word_t sign = negative ? 0x80000000u : 0u;
     int exponent = (int)(length) - 1 + scale;
     if (exponent > 1023) return (fp64_bits_t){0, sign | 0x7ff00000u};
     bool subnormal = exponent < -1022;
     int shift = subnormal ? -1074 - scale : (int)(length) - 53;
     fp64_bits_t mantissa;
     if (shift >= 0) {
-        mantissa = (fp64_bits_t){fp64_big_window(magnitude, (fp64_word_t)(shift), limbs), fp64_big_window(magnitude, (fp64_word_t)(shift) + 32, limbs)};
+        mantissa = (fp64_bits_t){fp64_words_window(words, word_count, (fp64_word_t)shift),
+                                 fp64_words_window(words, word_count, (fp64_word_t)shift + 32u)};
     } else {
-        mantissa = fp64_shift_left((fp64_bits_t){fp64_big_window(magnitude, 0, limbs), fp64_big_window(magnitude, 32, limbs)}, (fp64_word_t)(-shift));
+        mantissa = fp64_shift_left((fp64_bits_t){words[0], word_count > 1u ? words[1] : 0u}, (fp64_word_t)(-shift));
     }
     if (shift > 0) {
-        bool guard = (fp64_big_window(magnitude, (fp64_word_t)(shift - 1), limbs) & 1u) != 0;
-        bool sticky = fp64_big_any_below(magnitude, (fp64_word_t)(shift - 1), limbs);
-        if (guard && (sticky || (mantissa.low & 1u))) {
+        fp64_word_t guard_bit = (fp64_word_t)(shift - 1);
+        fp64_word_t guard_word = guard_bit >> 5;
+        bool guard = guard_word < word_count && ((words[guard_word] >> (guard_bit & 31u)) & 1u) != 0u;
+        if (guard && ((mantissa.low & 1u) != 0u || fp64_words_any_below(words, word_count, guard_bit))) {
             ++mantissa.low;
-            if (mantissa.low == 0) ++mantissa.high;
+            if (mantissa.low == 0u) ++mantissa.high;
         }
     }
     if (subnormal) return (fp64_bits_t){mantissa.low, sign | mantissa.high};
@@ -787,6 +1002,9 @@ static inline fp64_bits_t fp64_pack_fp64(FP64_BIG_VALUE magnitude, bool negative
     return (fp64_bits_t){mantissa.low, sign | ((fp64_word_t)(exponent + 1023) << 20) | (mantissa.high & 0xfffffu)};
 }
 
+#undef FP64_THREAD_ADDRESS
+#undef FP64_CONSTANT_ADDRESS
+#undef FP64_BIG_LIMB_CAPACITY
 #undef FP64_BIG_FUNCTION
 #undef FP64_BIG_VALUE
 

@@ -98,9 +98,11 @@ static inline fp64_word_t fp64_multiply_high(fp64_word_t a, fp64_word_t b) {
  * @~
  */
 static inline fp64_word_t fp64_uint128_length(fp64_uint128_t value) {
-    for (int i = 3; i >= 0; --i)
-        if (value.words[i] != 0) return (fp64_word_t)i * 32 + fp64_word_bit_length(value.words[i]);
-    return 0;
+    if (value.words[3] != 0u) return 96u + fp64_word_bit_length(value.words[3]);
+    if (value.words[2] != 0u) return 64u + fp64_word_bit_length(value.words[2]);
+    if (value.words[1] != 0u) return 32u + fp64_word_bit_length(value.words[1]);
+    if (value.words[0] != 0u) return fp64_word_bit_length(value.words[0]);
+    return 0u;
 }
 
 /**
@@ -180,7 +182,17 @@ static inline fp64_bits_t fp64_uint128_pack(fp64_uint128_t value, bool negative,
     bool subnormal = exponent < -1022;
     int shift = subnormal ? -1074 - scale : (int)length - 53;
     fp64_bits_t mantissa;
-    if (shift <= 0) {
+    if (!subnormal && shift >= 66) {
+        // 正規化数で最上位がビット118以上にある通常の経路では、上位2語（words[3], words[2]）から仮数と丸め境界を直接取り出す。
+        fp64_word_t s = (fp64_word_t)(shift - 64);
+        mantissa = (fp64_bits_t){(value.words[2] >> s) | (value.words[3] << (32u - s)), value.words[3] >> s};
+        fp64_word_t guard = (value.words[2] >> (s - 1u)) & 1u;
+        fp64_word_t sticky = ((value.words[2] & ((1u << (s - 1u)) - 1u)) | value.words[1] | value.words[0]) != 0u;
+        fp64_word_t increment = guard & (sticky | (mantissa.low & 1u));
+        fp64_word_t low = mantissa.low + increment;
+        mantissa.high += low < mantissa.low;
+        mantissa.low = low;
+    } else if (shift <= 0) {
         mantissa = fp64_shift_left((fp64_bits_t){value.words[0], value.words[1]}, (fp64_word_t)-shift);
     } else {
         // 保持する53ビットの仮数の直下に2ビットを残して右シフトする。
@@ -275,12 +287,19 @@ static inline fp64_bits_t fp64_fused_multiply_add(fp64_fma_operand_t a, fp64_fma
             return (fp64_bits_t){0, product_negative && c_negative ? 0x80000000u : 0};
         return c;
     }
-    if (ec != 0) mc.high |= 0x100000u;
+    fp64_word_t c_length;
+    if (ec != 0u) {
+        mc.high |= 0x100000u;
+        c_length = 53u;
+    } else {
+        c_length = mc.high != 0u ? 32u + fp64_word_bit_length(mc.high) : fp64_word_bit_length(mc.low);
+    }
     int product_scale = a.scale + b.scale;
-    int c_scale = ec != 0 ? (int)ec - 1075 : -1074;
-    fp64_uint128_t product = fp64_multiply_significands(ma, mb), addend = {{mc.low, mc.high, 0, 0}};
-    fp64_word_t product_length = fp64_uint128_length(product), c_length = fp64_uint128_length(addend);
-    if (c_length == 0) return fp64_uint128_pack(product, product_negative, product_scale);
+    fp64_uint128_t product = fp64_multiply_significands(ma, mb);
+    if (c_length == 0u) return fp64_uint128_pack(product, product_negative, product_scale);
+    int c_scale = ec != 0u ? (int)ec - 1075 : -1074;
+    fp64_uint128_t addend = {{mc.low, mc.high, 0, 0}};
+    fp64_word_t product_length = fp64_uint128_length(product);
     int product_top = product_scale + (int)product_length - 1, c_top = c_scale + (int)c_length - 1;
     int scale = (product_top > c_top ? product_top : c_top) - 126;
     // 仮数の積は最大106ビット、加数は最大53ビットである。

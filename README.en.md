@@ -100,11 +100,13 @@ The table below summarizes the main operations executed on the GPU and how each 
 
 ### Input analysis and CPU dispatch
 
-GPU kernels read each 64-bit FP64 input element as two 32-bit unsigned integers. First, the CPU encodes the row analysis of $A$ and the column analysis of $B$ into a single concurrent Metal compute command encoder. During the column analysis of $B$, adjacent threads read adjacent columns to coalesce memory accesses, while multiple SIMD groups divide the work along the inner dimension. Once both analyses complete and a memory barrier makes their writes visible, an aggregation kernel writes the overall integer widths $p_A, p_B$ and a nonfinite flag into a 12-byte result buffer.
+When an input array is at least 2 MiB and all of its virtual memory pages are mapped read-write, the CPU binds the caller's unified memory directly as a shared Metal buffer without copying. Smaller inputs or inputs containing read-only pages are copied into preallocated shared workspace buffers.
 
-If this initial analysis shows that all elements are finite but the integer widths exceed the CRT range, the CPU submits one additional command buffer to perform exponent adjustment. This submission reuses the scale buffers to analyze the columns of $A$ and the rows of $B$, computes the inner-dimension shifts $d_k$ on the GPU, and updates the row and column analysis results using the adjusted exponents. The original FP64 input buffers remain unmodified; the analysis and residue-conversion kernels add or subtract $d_k$ on the integer exponents directly.
+GPU kernels read each 64-bit FP64 input element as two 32-bit unsigned integers. First, the CPU encodes the row analysis of $A$ and the column analysis of $B$ into a single concurrent Metal compute command encoder. Each element decomposition extracts both the bounding exponent and the least-significant nonzero bit exponent in one pass. Multiple SIMD groups share the inner-dimension scan for each row of $A$, while adjacent threads read 32 adjacent columns of $B$ to coalesce memory accesses across multiple SIMD groups. Once both analyses complete and a memory barrier makes their writes visible, an aggregation kernel computes the overall integer widths $p_A, p_B$ and whether any nonfinite value is present.
 
-The CPU reads only the 12-byte analysis summary from the GPU to select the compute pipeline and allocate workspace buffers. When the CRT path is selected, the CPU prepares reconstruction coefficients and residue lookup tables that depend only on the dimensions and integer widths, never scanning matrix elements or computing dot products on the CPU. After encoding and submitting all GPU work, the CPU waits for GPU completion before returning the output.
+Six conditional indirect dispatches for inner-dimension exponent adjustment are pre-encoded immediately after the initial aggregation inside the same analysis command buffer. Only when all elements are finite and the unadjusted widths exceed the product of all 49 candidate moduli does the aggregation kernel populate nonzero threadgroup counts in the indirect dispatch grid table. Without an extra CPU round-trip or second command buffer submission, the same encoder then scans the column maxima of $A$ and row maxima of $B$, computes the shifts $d_k$ on the GPU, and re-runs the adjusted row/column analyses and final aggregation. On ordinary inputs, the indirect dispatch grids remain zero so the adjustment stages perform no work. The original FP64 input buffers are never modified; kernels add or subtract $d_k$ on integer exponents directly. Completion of the analysis command buffer is signaled via `MTLSharedEvent` to minimize CPU wakeup latency.
+
+The CPU reads only the analysis summary structure written by the GPU to select the compute pipeline and workspace capacities. When the CRT path is selected, the CPU builds value-independent reconstruction weights and residue lookup tables, then encodes residue conversion, modular matrix multiplication, and CRT reconstruction across all row batches into a single command buffer with unretained references. Per-stage GPU execution times are resolved from stage-boundary hardware timestamps (`MTLCounterSampleBuffer`). The CPU never scans matrix elements or computes dot products, and returns only after verifying that all submitted GPU work has completed.
 
 ### Matrix multiplication using integer residues
 
@@ -120,9 +122,9 @@ The division coefficients for each modulus, the lookup tables of power-of-two re
 
 #### Row batching and conversion to INT8 residues
 
-To bound intermediate memory usage, the residue matrix for $B$ is generated once and retained for the entire call, whereas $A$ and the output $C$ are processed in batches of rows (`batch_rows`).
+To bound intermediate memory usage, the residue matrix for $B$ is generated once and retained for the entire call, whereas $A$ and the output $C$ are processed in batches of rows (`batch_rows`). In the first batch, converting all of $B$ and converting the first row batch of $A$ write to disjoint buffers and are overlapped within a single concurrent compute encoder.
 
-In the residue-conversion kernel, each FP64 element is unpacked into its significand and exponent only once regardless of the number of moduli. When shifting a significand to the right to align it with the row or column reference exponent, the choice of $p_A$ and $p_B$ guarantees that all shifted-out bits are zero. The power-of-two residues multiplying the high and low words of the significand are fetched from a single table that packs both 8-bit residues into one 16-bit entry. For each modulus, the kernel computes the remainder from the upper 32 bits of a multiplication (`mulhi`) and at most one subtraction, then maps the result into a symmetric signed INT8 residue.
+In the residue-conversion kernel, each FP64 element is unpacked once into a compact two-word representation holding its aligned significand, shift, and sign regardless of the number of moduli. When shifting a significand to the right to align it with the row or column reference exponent, the choice of $p_A$ and $p_B$ guarantees that all shifted-out bits are zero. The power-of-two residues multiplying the high and low words of the significand are packed into 16-bit entries and cooperatively preloaded into threadgroup shared memory whenever the active portion fits within 8 KiB (4,096 entries). Modulus 256 is reduced directly via bit shifts and masks; for all other moduli, the kernel computes the remainder from the upper 32 bits of a reciprocal multiplication (`mulhi`) and at most one subtraction, mapping the result into a symmetric signed INT8 residue.
 
 #### INT8 matrix multiplication and dot-product splitting
 
@@ -137,15 +139,21 @@ For modulus 256, the kernel uses the input analysis results and $p_A, p_B$ to de
 
 #### Reducing block products with Strassen's algorithm
 
-For large matrices on the modular path, the library applies one level of Strassen's algorithm, partitioning each matrix into $2 \times 2$ blocks and computing the result with 7 block products instead of 8, when all of the following conditions hold:
+On the modular path, the library applies up to two levels of Strassen's algorithm according to the matrix dimensions and the device's maximum single-buffer length. When all of the following conditions hold and the intermediate buffers fit within the device limit, each matrix is partitioned into $4 \times 4$ (16) sub-blocks and multiplied using 49 block products instead of 64 (two-level Strassen):
 
-- $M \ge 1024$ and $N \ge 1024$
-- $M$ is even, $N$ is a multiple of 128, and $K$ is a multiple of 2048
+- $M \ge 2048$, $N \ge 2048$, and $K \ge 1024$
+- $M$ is a multiple of 4, $N$ is a multiple of 256, and $K$ is a multiple of 128
+- The effective row batch size is at least 256 rows
+
+Otherwise, when all of the following conditions hold and the intermediate buffers fit within the device limit, each matrix is partitioned into $2 \times 2$ (4) blocks and multiplied using 7 block products instead of 8 (one-level Strassen):
+
+- $M \ge 1024$, $N \ge 1024$, and $K \ge 512$
+- $M$ is even, $N$ is a multiple of 128, and $K$ is a multiple of 64
 - The effective row batch size is at least 128 rows
 
-Each batch processes an equal number of rows from the top and bottom halves of $A$ so that the total number of retained rows stays within `batch_rows`. The Strassen input kernel converts FP64 elements to integers and computes the modular block sums and differences in a single pass, without storing uncombined residue matrices in intermediate buffers. When inner-dimension exponent adjustment is active, each block uses the shifts $d_k$ corresponding to its half of the inner dimension. Likewise, the trailing-zero check for modulus 256 takes the minimum across both blocks participating in each sum or difference.
+Each batch draws an equal number of rows from each of the 2 or 4 partitioned row blocks of $A$ so that the total number of retained rows stays within `batch_rows`. The Strassen operand kernels convert FP64 elements to integers and evaluate the modular block linear combinations in a single pass without storing uncombined residue matrices. In two-level Strassen, both the 49-plane operand generator and the 16-sub-block output combiner stage 128 contiguous columns in threadgroup shared memory and flush them in full 128-byte cache-line bursts to avoid partial-line read-allocate traffic. When inner-dimension exponent adjustment is active, each block uses the shifts $d_k$ corresponding to its slice of the inner dimension, and the trailing-zero check for modulus 256 takes the minimum across all participating blocks.
 
-After the 7 block multiplications finish, a dedicated kernel assembles the 4 output quadrants modulo each $m_t$ before passing them to CRT reconstruction. Because all block additions and subtractions are performed in exact modular arithmetic, integer conversion and final rounding produce the exact same values as standard modular multiplication.
+For one-level Strassen, assembling the 4 output quadrants from the 7 block products is fused directly into the CRT reconstruction kernel, eliminating an intermediate combined buffer and separate kernel launch. For two-level Strassen, a dedicated combiner kernel reduces all 49 block products in a single read pass into the 16 output sub-blocks before CRT reconstruction. Because all block additions and subtractions use exact modular integer arithmetic, integer conversion and final rounding produce the exact same values as standard modular multiplication.
 
 #### CRT reconstruction and rounding to FP64
 
@@ -159,17 +167,17 @@ Because there are at most 49 moduli and each residue is at most 255, the sum of 
 
 Next, the kernel approximates the quotient $Y / P$ in FP32 from the precomputed ratios $W_t / P$ and residues $r_t$, selecting the nearest integer $q = \lfloor Y / P + 0.5 \rfloor$. With at most 49 moduli and $r_t \le 255$, the total absolute error introduced by FP32 rounding and summation is less than $0.1$, which guarantees that the exact integer difference $Y - qP$ satisfies $|Y - qP| < P$. If $|Y - qP| > P / 2$, a single subtraction or addition of $P$ yields the exact signed dot product in $(-P/2, P/2)$. Thus, FP32 is used solely to pick the candidate multiple $q$, while value recovery and final rounding to FP64 are performed entirely with exact integer arithmetic.
 
-Reconstruction kernels are compiled for four multi-precision array capacities (4, 8, 12, and 20 digits of 18 bits). At runtime, the CPU selects the smallest capacity that can hold $Y$, preventing GPU threads from carrying unused high-order digits.
+Reconstruction kernels are compiled for six multi-precision array capacities (4, 6, 8, 10, 12, and 20 digits of 18 bits). At runtime, the CPU selects the smallest capacity that can hold $Y$, preventing GPU threads from carrying unused high-order digits. During FP64 rounding, the active 18-bit digits are repacked once into 32-bit words so that significand bit windows are extracted purely by bit shifts without division by 18.
 
 ### FP64 fused multiply-add using integer arithmetic
 
-When the FP64 FMA path is selected, threadgroups divide the output matrix into $16 \times 16$ tiles. As threads cooperatively load tiles of $A$ and $B$ into threadgroup shared memory, they unpack each FP64 element into its signed significand and exponent. Multiple output threads in the same row or column reuse the unpacked values from shared memory, avoiding repeated unpacking of the same multiplicands at every FMA step. Terms along the inner dimension are accumulated in input order, and partial tiles at matrix boundaries accumulate only the valid terms. This path writes directly to the output buffer without allocating residue matrices or CRT workspace.
+When the FP64 FMA path is selected, each $16 \times 16$ threadgroup computes a $32 \times 32$ output tile, with each thread accumulating a $2 \times 2$ register tile. As threads cooperatively load $32 \times 16$ tiles of $A$ and $16 \times 32$ tiles of $B$ into threadgroup shared memory, they unpack each FP64 element once into its signed significand and exponent. Threads sharing a row or column, as well as the $2 \times 2$ outputs within each thread, reuse the unpacked operands from shared memory, avoiding repeated unpacking at every FMA step. Terms along the inner dimension are accumulated in input order, and partial tiles at matrix boundaries accumulate only the valid terms. This path writes directly to the output buffer without allocating residue matrices or CRT workspace.
 
 When the initial input analysis confirms that both input matrices contain only finite values, the CPU dispatches a pipeline compiled specifically for finite inputs, omitting per-step NaN and infinity checks on the multiplicands. Overflow during accumulation and subnormal rounding are handled identically in both pipelines.
 
 Each fused multiply-add step proceeds as follows:
 
-1. The two 53-bit significands are multiplied directly using 32-bit partial products and carries to form an exact integer of up to 106 bits. The product alone is never rounded to FP64 before addition.
+1. The two 53-bit significands are multiplied directly using 32-bit partial products, high-half 32-bit multiplication (`mulhi`), and carries to form an exact integer of up to 106 bits. The product alone is never rounded to FP64 before addition.
 2. The product and addend exponents are aligned inside 128-bit (four-word) unsigned integers. Exponent alignment separates 64-bit, 32-bit, and sub-32-bit shifts to avoid indexing arrays at variable runtime offsets. Any nonzero bits shifted below the 128-bit range are collapsed into the least significant bit as a sticky bit for final rounding.
 3. The aligned magnitudes are added when the product and addend have the same sign, and subtracted when their signs differ. In subtraction, the borrow from the most significant word determines the sign of the result. Expanding this borrow into a bit mask converts the two's-complement difference into its absolute value without branching on the sign across SIMD lanes.
 4. To round the 128-bit magnitude to FP64, the kernel reuses the exponent-alignment routine to leave two bits immediately below the 53-bit significand: the upper bit indicates a rounding midpoint (guard bit), and the lower bit records whether any lower bits were nonzero (sticky bit). Bitwise operations compute the round-to-nearest-even increment (`0` or `1`), and integer comparisons detect significand carry-out.
@@ -183,7 +191,7 @@ Building and running the library requires the following environment:
 - Build tools: Xcode capable of compiling Metal Shading Language 4 (`-std=metal4.0`), and CMake (minimum version 3.24, specified by `cmake_minimum_required` in [CMakeLists.txt](CMakeLists.txt))
 - Validation tools: Python 3 and a C++11 compiler are used only when building and running the test suite. The library itself requires no external numerical libraries; performance benchmarks compare against the macOS Accelerate framework.
 
-Each matrix dimension $M, N, K$ must fit within the signed 32-bit integer range (`INT_MAX`) supported by Metal tensors. In memory, the FP64 input buffers ($A$ and $B$), the output buffer ($C$), and the row and column analysis buffers are allocated for the full matrix dimensions. When inner-dimension exponent adjustment is performed, the multiplier allocates an additional buffer of $K$ 32-bit integers for the shifts $d_k$, and expands and reuses the analysis buffers so each can hold both the row and column counts of its input matrix. On the CRT path, the capacity of the intermediate residue buffers depends on the number of active moduli and the row batch size (`batch_rows`). On the FP64 FMA path, no intermediate residue buffers are used, so `batch_rows` does not affect workspace size.
+Each matrix dimension $M, N, K$ must fit within the signed 32-bit integer range (`INT_MAX`) supported by Metal tensors. In memory, the FP64 input buffers ($A$ and $B$) and output buffer ($C$) cover the full matrix dimensions, with read-write inputs of at least 2 MiB sharing the caller's memory directly without copying. To support single-command-buffer conditional exponent adjustment, each scale analysis buffer is sized for the larger of the row and column counts of its input matrix alongside a buffer of $K$ 32-bit integers for the inner-dimension shifts $d_k$. On the CRT path, the capacity of the intermediate residue buffers depends on the number of active moduli, the selected Strassen depth, and the row batch size (`batch_rows`). On the FP64 FMA path, no intermediate residue buffers are used, so `batch_rows` does not affect workspace size.
 
 Invalid arguments, CPU allocation failures, and Metal resource or execution errors are classified by return status (`apple_fp64_status_t`) and accompanied by a diagnostic message (`apple_fp64_error_t`). When a resource shortage or GPU execution failure occurs, the library reports the failure rather than falling back to CPU computation.
 
@@ -215,7 +223,7 @@ Running `ctest` executes five verification suites:
 
 1. Exact rational verification (`exact_matrix_products`): Uses `fractions.Fraction` from the Python standard library to compare every bit of the GPU output against an independently computed reference. For inputs handled by CRT (with or without exponent adjustment), it computes the exact rational dot product and rounds once to FP64; for inputs that exceed the CRT range after adjustment or contain nonfinite values, it rounds the exact rational result of each FMA step to FP64. Test cases cover normal rounding, ties-to-even midpoints, subnormals, overflow, cancellation, NaNs, infinities, splitting long INT32 dot products ($K = 131073$), varying trailing zero bits across rows and columns, and exponent adjustments where scaled values fall below the smallest positive FP64 subnormal or where out-of-range products cancel.
 2. Fused multiply-add unit verification (`fused_multiply_add`): Compares the integer-based FP64 FMA implementation against CPU hardware `fma` across 20,000 cases spanning the full exponent range and cancellation patterns.
-3. Multiplier reuse and Strassen verification (`repeated_matrix_products`, `cpp_matrix_product`): Reuses a single `apple_fp64_multiplier_t` across varying dimensions, batch sizes, and exponent ranges, and verifies failure diagnostics for invalid arguments and unreadable `.metallib` paths. It also tests Strassen multiplication on large rectangular matrices ($1026 \times 1152 \times 2048$) whose top, bottom, left, and right blocks have different trailing zero counts and different inner-dimension exponents, comparing every output bit against exact integer expectations. In addition, a C++ test includes the public header, links the library, and verifies a matrix product.
+3. Multiplier reuse and Strassen verification (`repeated_matrix_products`, `cpp_matrix_product`): Reuses a single `apple_fp64_multiplier_t` across varying dimensions, batch sizes, and exponent ranges, and verifies failure diagnostics for invalid arguments and unreadable `.metallib` paths. It also tests both one-level ($1026 \times 1152 \times 2048$) and two-level ($2052 \times 2304 \times 1024$) Strassen multiplication on large rectangular matrices whose partitioned blocks have different trailing zero counts and different inner-dimension exponents, comparing every output bit against exact integer expectations. In addition, it verifies 2 MiB inputs in read-only virtual memory pages and at non-page-aligned offsets, as well as C++ header inclusion and linking.
 4. Benchmark output verification (`benchmark_measurements`): Runs the `benchmark` subcommand, checks that intervals execute in the specified alternating order, and independently recomputes interval means, trial speed ratios, medians, minimums and maximums, and median absolute deviations from the printed interval timings to verify the displayed summaries.
 5. External consumer verification (`library_consumers`): Builds and runs independent C and C++ CMake projects that consume the library both via `add_subdirectory` and via `find_package(AppleSiliconFP64 CONFIG REQUIRED)` after installing and moving the package to a new directory, verifying header inclusion, linking, `fp64.metallib` discovery, and matrix multiplication.
 
@@ -242,7 +250,7 @@ Each measured trial runs both methods twice (four intervals in total). To balanc
 
 Both methods time each complete interval using a monotonic clock (`CLOCK_MONOTONIC`) on the calling thread and divide by the repetition count to obtain the wall-clock time per matrix product.
 
-- For `AppleSilicon-FP64`, every repetition runs a full `apple_fp64_multiply` call, including input analysis and conversion, workspace and output allocation, input copies, and GPU completion wait, followed by releasing the returned result buffer with `apple_fp64_result_destroy`. The GPU writes directly into the page-aligned output storage returned to the caller.
+- For `AppleSilicon-FP64`, every repetition runs a full `apple_fp64_multiply` call, including input analysis and conversion, workspace and output allocation, input buffer binding or copying, and GPU completion wait, followed by releasing the returned result buffer with `apple_fp64_result_destroy`. The GPU writes directly into the page-aligned output storage returned to the caller.
 - For `Accelerate`, every repetition writes into a preallocated output array reused across the benchmark.
 
 For each trial, the two interval times for each method are averaged, and the trial's speed ratio is computed by dividing the `Accelerate` trial mean by the `AppleSilicon-FP64` trial mean. After all trials complete, the tool prints the individual interval timings in execution order without excluding outliers, and reports the median, minimum, and maximum for each method's trial time and for the trial speed ratios. As a measure of timing variability, it also reports the median absolute deviation from the median divided by the median time, expressed as a percentage.
@@ -267,8 +275,8 @@ The table below lists the environment and configuration used for measurements wi
 |---|---|
 | Chip | Apple M3 Max with a 16-core CPU and a 40-core GPU. |
 | Memory | 128 GB. |
-| OS | macOS 27.0 (26A428). |
-| Development environment and build | Xcode 27.0 (27A266a), Release. |
+| OS | macOS 27.2.1 (26B131). |
+| Development environment and build | Xcode 27.2 (27B52), Release. |
 | Power | AC power. |
 | Runtime settings | Environment variables controlling Accelerate's thread count and Metal validation were unset. |
 | Concurrent activity | OS background tasks and desktop applications were running. |
@@ -286,43 +294,43 @@ for series in 1 2 3; do
 done
 ```
 
-In measurements with the ordinary uniform inputs, Metal initialization took 28.0–46.3 ms.
+In measurements with the ordinary uniform inputs, Metal initialization took 37.8–46.3 ms.
 
 Because speed ratios are aggregated from individual trial ratios, the median speed ratio generally differs slightly from the ratio of the two methods' median times. A speed ratio greater than `1` indicates that `AppleSilicon-FP64` is faster than `Accelerate`. Effective GFLOP/s is computed from the median overall wall-clock time using $2N^3$ operations for a square matrix product of order $N$. The following table shows the overall wall-clock times, trial speed ratios, and effective throughput of `AppleSilicon-FP64` on the ordinary inputs.
 
 | Order | Accelerate (ms) | AppleSilicon-FP64 (ms) | Speed ratio | AppleSilicon-FP64 effective GFLOP/s |
 |---:|---:|---:|---:|---:|
-| 128 | 0.0132 (0.0130–0.0137) | 0.5675 (0.4999–0.6400) | 0.023 (0.020–0.026) | 7.4 |
-| 256 | 0.0896 (0.0868–0.0927) | 0.7198 (0.6399–0.9237) | 0.123 (0.098–0.137) | 46.6 |
-| 512 | 0.3840 (0.3810–0.4005) | 1.3473 (1.2334–1.5448) | 0.288 (0.247–0.309) | 199.2 |
-| 1024 | 2.9435 (2.8911–3.0256) | 4.6256 (4.4305–4.8140) | 0.640 (0.602–0.667) | 464.3 |
-| 2048 | 23.6977 (23.5078–24.4395) | 24.9748 (24.6720–25.7605) | 0.950 (0.927–0.983) | 687.9 |
-| 4096 | 192.5540 (188.0395–196.9010) | 173.3290 (170.8985–175.3040) | 1.112 (1.092–1.132) | 792.9 |
-| 8192 | 1534.8580 (1514.8270–1583.9300) | 1337.1440 (1300.7025–1369.6780) | 1.152 (1.119–1.171) | 822.3 |
+| 128 | 0.0133 (0.0131–0.0134) | 0.4990 (0.4368–0.5516) | 0.027 (0.024–0.031) | 8.4 |
+| 256 | 0.0867 (0.0864–0.0880) | 0.6352 (0.5836–0.6969) | 0.137 (0.126–0.150) | 52.8 |
+| 512 | 0.3768 (0.3745–0.3838) | 1.2003 (1.1491–1.3669) | 0.312 (0.276–0.330) | 223.6 |
+| 1024 | 2.9535 (2.9265–3.0531) | 3.8372 (3.7687–4.0950) | 0.769 (0.719–0.789) | 559.6 |
+| 2048 | 23.4552 (23.2473–23.9620) | 22.8508 (22.4203–27.9023) | 1.024 (0.834–1.061) | 751.8 |
+| 4096 | 190.2685 (187.9610–196.8680) | 154.6545 (152.0530–186.4720) | 1.231 (1.056–1.275) | 888.7 |
+| 8192 | 1528.7190 (1519.5885–1681.8275) | 1200.7395 (1153.0115–1882.7295) | 1.280 (0.855–1.406) | 915.7 |
 
 Because the median absolute deviation from the median divided by the median time (%) is insensitive to a small number of large fluctuations, it should be read alongside the minimum and maximum trial times in the overall wall-clock time table. The table below shows timing variability across all 21 trials.
 
 | Order | Accelerate median absolute deviation (%) | AppleSilicon-FP64 median absolute deviation (%) |
 |---:|---:|---:|
-| 128 | 0.711 | 5.788 |
-| 256 | 1.143 | 5.085 |
-| 512 | 0.611 | 5.229 |
-| 1024 | 0.611 | 1.976 |
-| 2048 | 0.472 | 0.594 |
-| 4096 | 0.703 | 0.607 |
-| 8192 | 0.434 | 1.152 |
+| 128 | 0.215 | 5.370 |
+| 256 | 0.366 | 4.155 |
+| 512 | 0.423 | 3.972 |
+| 1024 | 0.473 | 1.356 |
+| 2048 | 0.296 | 1.548 |
+| 4096 | 0.490 | 1.677 |
+| 8192 | 0.171 | 3.831 |
 
-Metal workspace is the sum of the capacities of the Metal buffers used for computation; CPU input arrays and other host allocations consume additional memory. The following table breaks down the median GPU execution time by stage, the number of moduli selected, and the total Metal workspace capacity.
+Metal workspace is the sum of the capacities of all Metal buffers used for computation (including zero-copy shared input buffers); other host allocations consume additional memory. The following table breaks down the median GPU execution time by stage, the number of moduli selected, and the total Metal workspace capacity.
 
 | Order | Input conversion (ms) | GPU matrix multiplication (ms) | Reconstruction (ms) | Modulus count | Metal workspace (MiB) |
 |---:|---:|---:|---:|---:|---:|
-| 128 | 0.063 | 0.030 | 0.018 | 15 | 1.119 |
-| 256 | 0.131 | 0.086 | 0.030 | 15 | 4.357 |
-| 512 | 0.387 | 0.423 | 0.125 | 15 | 13.550 |
-| 1024 | 1.223 | 2.652 | 0.465 | 15 | 46.562 |
-| 2048 | 2.727 | 19.121 | 2.699 | 16 | 244.085 |
-| 4096 | 7.584 | 152.796 | 10.663 | 16 | 904.132 |
-| 8192 | 38.097 | 1219.881 | 41.564 | 16 | 3472.226 |
+| 128 | 0.050 | 0.026 | 0.015 | 15 | 1.120 |
+| 256 | 0.081 | 0.089 | 0.024 | 15 | 4.358 |
+| 512 | 0.199 | 0.451 | 0.095 | 15 | 13.552 |
+| 1024 | 0.499 | 2.354 | 0.404 | 15 | 63.441 |
+| 2048 | 3.164 | 17.267 | 2.658 | 16 | 349.093 |
+| 4096 | 10.848 | 132.756 | 10.353 | 16 | 1282.148 |
+| 8192 | 51.092 | 1052.715 | 40.460 | 16 | 4900.257 |
 
 Across all measured orders with the ordinary uniform inputs, the maximum absolute difference from `Accelerate` was `1.492e-12`.
 
@@ -334,29 +342,29 @@ These inputs were passed to the public C API and measured across three sets of s
 
 | Order | Input signs | Accelerate (ms) | AppleSilicon-FP64 (ms) | GPU matrix multiplication (ms) | Modulus count | AppleSilicon-FP64 median absolute deviation (%) | Metal workspace (MiB) |
 |---:|---|---:|---:|---:|---:|---:|---:|
-| 32 | Mixed positive and negative | 0.000520 (0.000518–0.000549) | 0.749960 (0.646867–0.846608) | 0.018 | 15 | 6.181 | 0.114 |
-| 64 | Mixed positive and negative | 0.002129 (0.002116–0.002548) | 0.804655 (0.664664–0.874804) | 0.025 | 15 | 3.935 | 0.310 |
-| 128 | Mixed positive and negative | 0.013319 (0.013270–0.014881) | 0.836678 (0.726169–0.886571) | 0.027 | 15 | 1.874 | 1.120 |
-| 512 | Mixed positive and negative | 0.383215 (0.380586–0.389694) | 1.786138 (1.610000–2.011351) | 0.431 | 15 | 4.709 | 13.552 |
-| 512 | Nonnegative | 0.383350 (0.379599–0.387721) | 1.729391 (1.450906–1.993316) | 0.432 | 15 | 6.203 | 13.552 |
-| 1024 | Mixed positive and negative | 2.966559 (2.936794–3.204647) | 5.261150 (5.129150–5.457150) | 2.659 | 15 | 1.396 | 46.566 |
-| 1024 | Nonnegative | 2.951970 (2.895000–3.147028) | 5.241000 (4.943091–5.470100) | 2.658 | 15 | 1.964 | 46.566 |
-| 2048 | Mixed positive and negative | 23.728500 (23.554333–24.348334) | 26.109500 (25.694000–27.047750) | 19.154 | 16 | 0.431 | 244.093 |
-| 2048 | Nonnegative | 23.599500 (23.347333–24.261834) | 26.144250 (25.449250–26.840500) | 19.106 | 16 | 0.731 | 244.093 |
-| 4096 | Mixed positive and negative | 194.341000 (189.743000–213.096500) | 176.196500 (175.222500–177.843500) | 152.970 | 16 | 0.295 | 904.148 |
-| 4096 | Nonnegative | 191.328000 (187.696000–196.124500) | 175.896500 (173.647500–177.203000) | 152.514 | 16 | 0.428 | 904.148 |
-| 8192 | Mixed positive and negative | 1538.281500 (1511.738500–1694.330500) | 1356.759500 (1307.479000–1777.079000) | 1225.263 | 16 | 1.966 | 3472.257 |
-| 8192 | Nonnegative | 1534.375000 (1519.494000–1541.803500) | 1342.934500 (1311.778500–1390.592000) | 1224.072 | 16 | 1.198 | 3472.257 |
+| 32 | Mixed positive and negative | 0.000523 (0.000516–0.000529) | 0.432705 (0.371172–0.509603) | 0.017 | 15 | 5.699 | 0.114 |
+| 64 | Mixed positive and negative | 0.002141 (0.002109–0.002153) | 0.456789 (0.391138–0.572396) | 0.022 | 15 | 7.999 | 0.310 |
+| 128 | Mixed positive and negative | 0.013348 (0.013195–0.013427) | 0.501339 (0.410667–0.588705) | 0.029 | 15 | 8.323 | 1.120 |
+| 512 | Mixed positive and negative | 0.378617 (0.371633–0.390125) | 1.281868 (1.185679–1.442224) | 0.452 | 15 | 4.970 | 13.552 |
+| 512 | Nonnegative | 0.377241 (0.372649–0.386904) | 1.231750 (1.059959–1.478972) | 0.436 | 15 | 4.151 | 13.552 |
+| 1024 | Mixed positive and negative | 2.986706 (2.932647–3.100147) | 4.058091 (3.891423–4.668654) | 2.352 | 15 | 2.288 | 63.441 |
+| 1024 | Nonnegative | 3.028088 (2.943147–3.066500) | 4.029923 (3.866654–4.588458) | 2.353 | 15 | 3.154 | 63.441 |
+| 2048 | Mixed positive and negative | 24.182667 (23.431000–24.921000) | 23.212667 (22.896000–24.398167) | 17.020 | 16 | 0.785 | 349.093 |
+| 2048 | Nonnegative | 24.132250 (23.371000–25.080000) | 23.191667 (22.891667–25.280167) | 17.017 | 16 | 0.465 | 349.093 |
+| 4096 | Mixed positive and negative | 194.969000 (190.031000–198.706000) | 153.764000 (153.038500–159.105500) | 132.412 | 16 | 0.229 | 1282.148 |
+| 4096 | Nonnegative | 195.114000 (188.907500–200.526500) | 153.767000 (152.259500–159.905500) | 132.570 | 16 | 0.363 | 1282.148 |
+| 8192 | Mixed positive and negative | 1554.952500 (1535.513000–1738.020500) | 1218.601500 (1160.873000–1707.866500) | 1105.081 | 16 | 4.724 | 4900.257 |
+| 8192 | Nonnegative | 1557.019500 (1534.357000–1591.914500) | 1198.905000 (1160.231000–1739.485500) | 1051.542 | 16 | 3.139 | 4900.257 |
 
 For these measured inputs, the maximum absolute differences from `Accelerate` were `1.492e-12` with mixed signs and `2.501e-11` with nonnegative values.
 
 As an example where inner-dimension exponent adjustment cannot narrow the integer widths, a matrix of order 1024 was also measured with exponents alternating in a checkerboard pattern across both rows and columns. Using 0-based row and column indices, when the sum of the row and column indices is even, elements of $A$ are multiplied by $2^{-500}$ and elements of $B$ by $2^{500}$; when the sum is odd, the factors are reversed. Because every column of $A$ and every row of $B$ contains both $2^{-500}$-scaled and $2^{500}$-scaled elements, adjusting exponents along the inner dimension leaves the integer widths unchanged.
 
-Three sets of seven trials (21 trials in total) were measured under the same conditions using the mixed-sign random inputs. "Input analysis" includes the time spent computing exponent adjustments and re-running the row and column analysis. The modulus count is `0`, indicating that the library selected the integer-based FP64 FMA path. The table below shows the measurement results for the 1024-order checkerboard-exponent input.
+Three sets of seven trials (21 trials in total) were measured under the same conditions using the mixed-sign random inputs. "Input analysis" includes the time spent executing the indirect-dispatched exponent adjustment and re-analysis inside the analysis command buffer. The modulus count is `0`, indicating that the library selected the integer-based FP64 FMA path. The table below shows the measurement results for the 1024-order checkerboard-exponent input.
 
 | Order | Accelerate (ms) | AppleSilicon-FP64 (ms) | Input analysis (ms) | GPU fused multiply-add (ms) | AppleSilicon-FP64 median absolute deviation (%) | Metal workspace (MiB) |
 |---:|---:|---:|---:|---:|---:|---:|
-| 1024 | 2.959889 (2.899500–3.062088) | 49.129750 (48.067250–50.277250) | 0.353 | 47.206 | 0.913 | 24.027 |
+| 1024 | 3.077412 (2.973500–3.284469) | 46.622750 (45.887250–49.628500) | 0.232 | 45.246 | 0.794 | 24.027 |
 
 For this input, the maximum absolute difference from `Accelerate` was `0`.
 
@@ -364,23 +372,23 @@ For this input, the maximum absolute difference from `Accelerate` was `0`.
 
 #### Matrix size and comparison results
 
-With the ordinary uniform inputs, `Accelerate` is faster in all 21 trials for matrices up to order 2048, whereas `AppleSilicon-FP64` is faster in all 21 trials at orders 4096 and 8192.
+With the ordinary uniform inputs, `Accelerate` is faster in all 21 trials for matrices up to order 1024, whereas at order 2048 and above the median speed ratio exceeds `1` and `AppleSilicon-FP64` is faster (`1.024` at order 2048, `1.231` at order 4096, and `1.280` at order 8192). At order 4096, `AppleSilicon-FP64` outperformed `Accelerate` in all 21 trials.
 
-Doubling the order of a square matrix increases the operation count of standard matrix multiplication by a factor of 8. By comparison, the median overall wall-clock time of `AppleSilicon-FP64` increases by a factor of approximately 6.94 from order 2048 to 4096, and by approximately 7.71 from order 4096 to 8192. Orders 2048 and above use the one-level Strassen algorithm described in "Matrix multiplication using integer residues." However, because the number of active moduli also changes with the matrix dimensions, comparing timings across different orders does not isolate the speedup of Strassen's algorithm alone.
+Doubling the order of a square matrix increases the operation count of standard matrix multiplication by a factor of 8. By comparison, the median overall wall-clock time of `AppleSilicon-FP64` increases by a factor of approximately 5.96 from order 1024 to 2048, 6.77 from order 2048 to 4096, and 7.76 from order 4096 to 8192. Order 1024 uses one-level Strassen multiplication and orders 2048 and above use two-level Strassen multiplication. However, because the number of active moduli also changes with the matrix dimensions, comparing timings across different orders does not isolate the speedup of Strassen's algorithm alone.
 
-Note that the tables compare wall-clock times when calls reuse an existing `apple_fp64_multiplier_t`. Creating a new multiplier on every call would add Metal initialization overhead (28.0–46.3 ms). In addition, `Accelerate` writes into a preallocated output array, whereas `AppleSilicon-FP64` allocates and releases the output buffer on every call, so the two APIs perform different per-call memory management work.
+Note that the tables compare wall-clock times when calls reuse an existing `apple_fp64_multiplier_t`. Creating a new multiplier on every call would add Metal initialization overhead (37.8–46.3 ms). In addition, `Accelerate` writes into a preallocated output array, whereas `AppleSilicon-FP64` allocates and releases the output buffer on every call, so the two APIs perform different per-call memory management work.
 
 #### Input analysis and small matrices
 
 To determine integer widths that preserve all input bits without loss, `AppleSilicon-FP64` analyzes the inputs on the GPU and synchronizes with the CPU to select a pipeline on every call. Skipping this per-call analysis would risk truncating smaller terms when matrices with different exponent distributions are passed to the same multiplier.
 
-At order 128, the sum of the median GPU stage times accounts for only about 19% of the median overall wall-clock time. When the total computation volume is small, fixed overheads (command encoding, CPU-GPU synchronization, and output buffer allocation and deallocation) represent a large share of the total elapsed time. Because the median stage times and the median overall time are not necessarily drawn from the same individual trial, their difference cannot be interpreted directly as exact CPU execution time.
+At order 128, the sum of the median GPU stage times accounts for only about 18% of the median overall wall-clock time. When the total computation volume is small, fixed overheads (command encoding, CPU-GPU synchronization, and output buffer allocation and deallocation) represent a large share of the total elapsed time. Because the median stage times and the median overall time are not necessarily drawn from the same individual trial, their difference cannot be interpreted directly as exact CPU execution time.
 
 #### Large matrices and memory
 
-At order 8192, INT8 modular matrix multiplication accounts for approximately 94% of the sum of the median GPU stage times. Consequently, throughput for large matrices depends primarily on how efficiently the GPU executes the required number of modular matrix products. Because the integer widths are derived from the input values, the number of moduli, and thus the total multiplication work, varies with the input distribution.
+At order 8192, INT8 modular matrix multiplication accounts for approximately 92% of the sum of the median GPU stage times. Consequently, throughput for large matrices depends primarily on how efficiently the GPU executes the required number of modular matrix products. Because the integer widths are derived from the input values, the number of moduli, and thus the total multiplication work, varies with the input distribution.
 
-Total Metal workspace increases by a factor of approximately 3.84 from order 4096 to 8192. Because the FP64 input and output buffers and the residue buffer for $B$ must cover the full matrices, reducing `batch_rows` does not shrink total memory usage in the same proportion. Furthermore, setting `batch_rows` below 128 disables Strassen's algorithm, so both execution time and memory footprint should be measured when tuning `batch_rows`.
+Total Metal workspace increases by a factor of approximately 3.82 from order 4096 to 8192. Because the FP64 input and output buffers and the residue buffer for $B$ (49 block-operand planes per modulus under two-level Strassen) must cover the full matrices, reducing `batch_rows` does not shrink total memory usage in the same proportion. Furthermore, setting `batch_rows` below 256 steps down from two-level to one-level Strassen, and setting it below 128 disables Strassen's algorithm altogether, so both execution time and memory footprint should be measured when tuning `batch_rows`.
 
 #### Accuracy and scope of measurement
 
@@ -390,11 +398,11 @@ By contrast, inputs that still exceed the CRT range after exponent adjustment fa
 
 #### Performance over a wide exponent range
 
-Overall performance is not dictated by the global exponent span of the matrices alone. When opposing exponent changes in $A$ and $B$ cancel along the inner dimension, exponent adjustment narrows the required integer widths enough for lossless integer conversion, enabling the fast INT8 matrix multiplication and CRT path. On the measured canceling-exponent inputs, the library selected the same number of moduli (15 or 16) as on ordinary inputs and achieved similar large-matrix execution times.
+Overall performance is not dictated by the global exponent span of the matrices alone. When opposing exponent changes in $A$ and $B$ cancel along the inner dimension, exponent adjustment narrows the required integer widths enough for lossless integer conversion, enabling the fast INT8 matrix multiplication and CRT path. On the measured canceling-exponent inputs, the library selected the same number of moduli (15 or 16) as on ordinary inputs and achieved execution times close to those of ordinary inputs across all orders.
 
-At orders 4096 and 8192 with canceling exponents, the median trial speed ratios show that `AppleSilicon-FP64` is approximately 1.09–1.14 times faster than `Accelerate`. However, at order 8192 with mixed signs, some trials ran slower than `Accelerate` (up to 1777.079 ms), so performance estimates should account for the full observed range rather than the median alone.
+At orders 2048, 4096, and 8192 with canceling exponents, the median trial speed ratios show that `AppleSilicon-FP64` is approximately 1.03–1.29 times faster than `Accelerate`. However, at order 8192, some trials ran slower than `Accelerate` (up to 1707.867 ms and 1739.486 ms), so performance estimates should account for the full observed range rather than the median alone.
 
-Exponent adjustment adds one extra pass of GPU analysis and CPU synchronization. For small matrices, this extra pass represents a noticeable fraction of the total runtime. Moreover, when exponents vary across both rows and columns so that adjustment cannot bring the integer widths within the CRT range (as in the 1024-order checkerboard input), the library pays the cost of the extra analysis pass and then runs the slower FP64 FMA path, yielding no speedup from exponent adjustment.
+Because conditional exponent adjustment runs via indirect dispatches inside the same analysis command buffer, it incurs no extra CPU-GPU synchronization round-trip, though it adds GPU column/row scans and re-analysis. When exponents vary across both rows and columns so that adjustment cannot bring the integer widths within the CRT range (as in the 1024-order checkerboard input), the GPU executes those extra analysis scans before running the FP64 FMA path, yielding no speedup from exponent adjustment.
 
 Memory usage on wide-exponent inputs likewise depends on whether the adjusted inputs fit within the CRT range (which allocates residue and reconstruction buffers according to the modulus count) or fall back to the FMA path. Finally, all reported numbers reflect the hardware, software, and input distributions specified in this section; performance on other Apple Silicon GPUs or input distributions should be measured under the target conditions.
 
